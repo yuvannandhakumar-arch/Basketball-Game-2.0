@@ -1,0 +1,524 @@
+"""
+basketball_game.py
+Simple 2-player (human vs AI) basketball shooting mini-game using pygame.
+
+Controls:
+- Left / Right arrows or A / D : move player horizontally
+- Spacebar : charge and release shot (hold to increase power)
+- R : restart game
+- P : pause/unpause
+- Escape : go to menu
+
+Gameplay:
+- Turn-based shooting: player shoots then AI shoots.
+- AI difficulty modes: Beginner, Easy, Hard (affects accuracy and decision making).
+"""
+
+import pygame
+import sys
+import math
+import random
+from enum import Enum
+
+# -----------------------
+# Config / Constants
+# -----------------------
+WIDTH, HEIGHT = 900, 600
+FPS = 60
+GRAVITY = 0.45
+
+PLAYER_Y = HEIGHT - 70
+HOOP_X = WIDTH - 180
+HOOP_Y = 220
+HOOP_RADIUS = 18
+BALL_RADIUS = 9
+
+FONT_NAME = "freesansbold.ttf"
+
+GAME_DURATION_SECONDS = 90  # match length
+
+# AI skill parameters by difficulty (accuracy modifier, windiness)
+DIFFICULTY_SETTINGS = {
+    "Beginner": {"acc": 0.55, "spread": 0.25, "delay": 1.4},
+    "Easy": {"acc": 0.72, "spread": 0.15, "delay": 1.0},
+    "Hard": {"acc": 0.88, "spread": 0.07, "delay": 0.6},
+}
+
+# Colors
+WHITE = (255, 255, 255)
+BLACK = (20, 20, 20)
+GREEN = (40, 200, 100)
+RED = (220, 60, 60)
+ORANGE = (255, 165, 0)
+BLUE = (60, 140, 240)
+DARK = (35, 35, 35)
+GOLD = (230, 190, 60)
+GRAY = (160, 160, 160)
+
+# -----------------------
+# Helper classes
+# -----------------------
+class GameState(Enum):
+    MENU = 1
+    PLAYING = 2
+    PAUSED = 3
+    GAME_OVER = 4
+
+# -----------------------
+# Ball physics
+# -----------------------
+class Ball:
+    def __init__(self, x, y):
+        self.reset(x, y)
+
+    def reset(self, x, y):
+        self.x = x
+        self.y = y
+        self.vx = 0.0
+        self.vy = 0.0
+        self.active = False  # active means in-flight
+        self.owner = "player"  # or "ai"
+        self.scored = False
+
+    def update(self):
+        if not self.active: return
+        self.vy += GRAVITY
+        self.x += self.vx
+        self.y += self.vy
+
+        # floor collision
+        if self.y > HEIGHT - BALL_RADIUS - 10:
+            self.y = HEIGHT - BALL_RADIUS - 10
+            self.vy *= -0.4
+            self.vx *= 0.6
+            if abs(self.vy) < 2:
+                # come to rest
+                self.active = False
+
+    def draw(self, surf):
+        pygame.draw.circle(surf, ORANGE, (int(self.x), int(self.y)), BALL_RADIUS)
+        # simple highlight
+        pygame.draw.circle(surf, (255,220,160), (int(self.x-3), int(self.y-4)), 3)
+
+# -----------------------
+# Player class
+# -----------------------
+class Player:
+    def __init__(self, x, color=BLUE):
+        self.x = x
+        self.y = PLAYER_Y
+        self.color = color
+        self.speed = 5
+        self.width = 34
+        self.height = 50
+        self.shooting = False
+        self.charge = 0.0
+
+    def move(self, dx):
+        self.x += dx * self.speed
+        self.x = max(30, min(WIDTH-30, self.x))
+
+    def start_charge(self):
+        self.shooting = True
+        self.charge = 0.0
+
+    def charge_up(self, dt):
+        if self.shooting:
+            # charge clamp
+            self.charge = min(1.6, self.charge + dt * 0.8)
+
+    def shoot(self, ball, angle=None):
+        # compute velocity from charge and angle
+        power = 10.0 + self.charge * 20.0
+        if angle is None:
+            # default: aim towards hoop
+            dx = HOOP_X - self.x
+            dy = HOOP_Y - self.y
+            angle = math.atan2(dy, dx)
+        ball.reset(self.x, self.y - 10)
+        ball.active = True
+        ball.owner = "player"
+        ball.vx = math.cos(angle) * power
+        ball.vy = math.sin(angle) * power
+        self.shooting = False
+        self.charge = 0.0
+
+    def draw(self, surf):
+        # body
+        rect = pygame.Rect(self.x - self.width//2, self.y - self.height, self.width, self.height)
+        pygame.draw.rect(surf, self.color, rect, border_radius=8)
+        # head
+        pygame.draw.circle(surf, GOLD, (int(self.x), int(self.y - self.height - 10)), 10)
+        # simple eyes
+        pygame.draw.circle(surf, BLACK, (int(self.x - 3), int(self.y - self.height - 10)), 2)
+        pygame.draw.circle(surf, BLACK, (int(self.x + 3), int(self.y - self.height - 10)), 2)
+        # hands (if charging show a "ball glow")
+        if self.shooting:
+            glow_radius = 12 + int(self.charge * 8)
+            pygame.draw.circle(surf, (255, 200, 80), (int(self.x+10), int(self.y - self.height + 8)), glow_radius, 0)
+
+# -----------------------
+# AI logic
+# -----------------------
+class SimpleAI:
+    def __init__(self, difficulty):
+        self.difficulty = difficulty
+        self.settings = DIFFICULTY_SETTINGS[difficulty]
+        self.x = WIDTH//2 - 120
+        self.y = PLAYER_Y
+        self.width = 34
+        self.height = 50
+
+    def decide_and_shoot(self, ball, difficulty):
+        # AI will pick a target position around hoop and calculate velocity to get ball in.
+        settings = DIFFICULTY_SETTINGS[difficulty]
+        # bias AI position: closer or further
+        aim_variation = settings['spread'] * (random.random() - 0.5) * 2.0
+        # aim: basic ballistic shoot toward hoop with some variation
+        target_x = HOOP_X + aim_variation * 200
+        dx = target_x - self.x
+        dy = HOOP_Y - self.y
+        # compute rough angle using simple formula: angle = arctan((v^2 ± sqrt(...))/(g*dx))
+        # We'll pick a base power and add noise to simulate skill
+        base_power = 16.0
+        power_noise = (1.0 - settings['acc']) * 8.0 * (random.random() - 0.5)
+        power = base_power + power_noise
+
+        # Solve for angle roughly using arctan2(dy, dx) and add small correction
+        angle = math.atan2(dy, dx) - (aim_variation * 0.6)
+        # small random miss based on accuracy
+        miss = (1.0 - settings['acc']) * 0.9
+        angle += (random.random() - 0.5) * miss
+
+        # velocity components
+        ball.reset(self.x, self.y - 10)
+        ball.active = True
+        ball.owner = "ai"
+        ball.vx = math.cos(angle) * power
+        ball.vy = math.sin(angle) * power
+
+# -----------------------
+# UI helpers
+# -----------------------
+def draw_text(surf, text, size, x, y, color=WHITE, center=True):
+    font = pygame.font.Font(FONT_NAME, size)
+    text_surf = font.render(text, True, color)
+    rect = text_surf.get_rect()
+    if center:
+        rect.center = (x, y)
+    else:
+        rect.topleft = (x, y)
+    surf.blit(text_surf, rect)
+
+def draw_hoop(surf, x, y):
+    # backboard
+    pygame.draw.rect(surf, WHITE, (x+20, y-50, 12, 80))
+    # rim
+    pygame.draw.circle(surf, RED, (x, y), HOOP_RADIUS, 4)
+    # net (a few lines)
+    for i in range(-2, 3):
+        pygame.draw.line(surf, WHITE, (x + i*6, y + 5), (x + i*6 - 6, y + 25), 1)
+
+def draw_icons_toolbar(surf):
+    # Simple icons: ball, hoop, pause icon
+    # Ball icon
+    pygame.draw.circle(surf, ORANGE, (40, 40), 12)
+    pygame.draw.circle(surf, (255,220,160), (37, 36), 3)
+    draw_text(surf, "Basketball Game", 18, 120, 36, color=WHITE, center=False)
+    # Mode icon placeholder (a little crown for hard)
+    pygame.draw.polygon(surf, GOLD, [(WIDTH-120, 30), (WIDTH-132, 52), (WIDTH-108, 52)])
+
+# -----------------------
+# Collision / scoring helpers
+# -----------------------
+def check_score(ball):
+    """Check if ball passes through hoop area -> score."""
+    if not ball.active:
+        return False
+    # simple heuristic: if ball center passes roughly within rim area and is descending
+    dx = ball.x - HOOP_X
+    dy = ball.y - HOOP_Y
+    dist = math.hypot(dx, dy)
+    # require ball to pass close to rim and be moving downward
+    if dist < HOOP_RADIUS + 6 and ball.vy > 0:
+        # further check: ensure ball came from above the rim slightly
+        if ball.y < HOOP_Y + 25:
+            return True
+    return False
+
+# -----------------------
+# Main game class
+# -----------------------
+class BasketballGame:
+    def __init__(self):
+        pygame.init()
+        pygame.display.set_caption("Mini Basketball — Player vs AI")
+        self.screen = pygame.display.set_mode((WIDTH, HEIGHT))
+        self.clock = pygame.time.Clock()
+        self.state = GameState.MENU
+        self.selected_mode = "Beginner"
+        self.reset_match()
+
+    def reset_match(self):
+        self.player = Player(120, color=BLUE)
+        self.ai = SimpleAI(self.selected_mode)
+        self.ball = Ball(self.player.x, self.player.y - 20)
+        self.player_score = 0
+        self.ai_score = 0
+        self.turn = "player"  # or "ai"
+        self.match_time = GAME_DURATION_SECONDS
+        self.last_score_time = 0
+        self.game_over_reason = ""
+        self.menu_selected_idx = 0
+
+        # UI
+        self.paused = False
+        self.state = GameState.MENU
+
+    def start_game(self):
+        self.player_score = 0
+        self.ai_score = 0
+        self.match_time = GAME_DURATION_SECONDS
+        self.state = GameState.PLAYING
+        self.turn = "player"
+        self.ball.reset(self.player.x, self.player.y - 20)
+
+    def toggle_pause(self):
+        if self.state == GameState.PLAYING:
+            self.state = GameState.PAUSED
+        elif self.state == GameState.PAUSED:
+            self.state = GameState.PLAYING
+
+    def update(self, dt):
+        if self.state != GameState.PLAYING:
+            return
+
+        # timer
+        self.match_time -= dt
+        if self.match_time <= 0:
+            self.match_time = 0
+            self.state = GameState.GAME_OVER
+            if self.player_score > self.ai_score:
+                self.game_over_reason = "You win!"
+            elif self.player_score < self.ai_score:
+                self.game_over_reason = "AI wins."
+            else:
+                self.game_over_reason = "Tie game."
+
+        # player input charge
+        self.player.charge_up(dt)
+
+        # update ball physics
+        self.ball.update()
+
+        # scoring detection
+        if not self.ball.scored and check_score(self.ball):
+            # award points, slight delay then reset and swap turns
+            self.ball.scored = True
+            if self.ball.owner == "player":
+                self.player_score += 2
+            else:
+                self.ai_score += 2
+            self.last_score_time = pygame.time.get_ticks()
+            # deactivate ball gently
+            self.ball.active = False
+
+        # if ball is inactive and it was an AI turn, swap to player
+        if not self.ball.active and self.turn == "ai" and not self.ball.scored:
+            # AI finished its shot (miss or rested) -> back to player
+            self.turn = "player"
+
+        # After scoring, reset ball and next turn after short pause
+        if self.ball.scored:
+            # short pause then reset
+            if pygame.time.get_ticks() - self.last_score_time > 900:
+                # reset positions, ball, continue with opposite turn
+                self.ball.scored = False
+                # alternate who starts
+                self.turn = "ai" if self.turn == "player" else "player"
+                # place players back
+                self.player.x = 120
+                self.ai.x = WIDTH//2 - 120
+
+                # reset ball to current turn owner's hand
+                if self.turn == "player":
+                    self.ball.reset(self.player.x, self.player.y - 20)
+                else:
+                    self.ball.reset(self.ai.x, self.ai.y - 20)
+                self.ball.active = False
+
+        # AI behaviour if it's AI turn and ball not active (i.e., AI should take shot)
+        if self.turn == "ai" and not self.ball.active and not self.ball.scored:
+            # AI waits for a short delay then shoots
+            settings = DIFFICULTY_SETTINGS[self.selected_mode]
+            # simulate thinking time
+            if not hasattr(self, "_ai_timer"):
+                self._ai_timer = 0.0
+            self._ai_timer += dt
+            if self._ai_timer >= settings['delay']:
+                self._ai_timer = 0.0
+                # optionally move AI left/right toward some randomized spot
+                target_x = HOOP_X - 150 + random.uniform(-40, 40)
+                # move AI towards target over short time
+                self.ai.x = max(30, min(WIDTH-30, target_x))
+                # AI shoots
+                self.ai.decide_and_shoot(self.ball, self.selected_mode)
+                # switch turn after AI shot
+                self.turn = "player"
+
+    def handle_events(self):
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+
+            if event.type == pygame.KEYDOWN:
+                if self.state == GameState.MENU:
+                    if event.key == pygame.K_RETURN:
+                        # start from menu selection
+                        self.start_game()
+                    elif event.key == pygame.K_DOWN:
+                        # cycle difficulty
+                        modes = list(DIFFICULTY_SETTINGS.keys())
+                        idx = modes.index(self.selected_mode)
+                        idx = (idx + 1) % len(modes)
+                        self.selected_mode = modes[idx]
+                    elif event.key == pygame.K_UP:
+                        modes = list(DIFFICULTY_SETTINGS.keys())
+                        idx = modes.index(self.selected_mode)
+                        idx = (idx - 1) % len(modes)
+                        self.selected_mode = modes[idx]
+                elif self.state == GameState.PLAYING:
+                    if event.key in (pygame.K_LEFT, pygame.K_a):
+                        # move left will be handled in continuous input
+                        pass
+                    if event.key in (pygame.K_RIGHT, pygame.K_d):
+                        pass
+                    if event.key == pygame.K_SPACE:
+                        # begin charge
+                        if self.turn == "player" and not self.ball.active:
+                            self.player.start_charge()
+                    if event.key == pygame.K_p:
+                        self.toggle_pause()
+                    if event.key == pygame.K_ESCAPE:
+                        self.state = GameState.MENU
+                    if event.key == pygame.K_r:
+                        self.reset_match()
+                elif self.state == GameState.PAUSED:
+                    if event.key == pygame.K_p:
+                        self.toggle_pause()
+                elif self.state == GameState.GAME_OVER:
+                    if event.key == pygame.K_r:
+                        self.reset_match()
+                    if event.key == pygame.K_RETURN:
+                        self.reset_match()
+
+            if event.type == pygame.KEYUP:
+                if event.key == pygame.K_SPACE:
+                    # release charge and shoot
+                    if self.turn == "player" and self.player.shooting and not self.ball.active:
+                        # optional: let player slightly control angle with mouse direction
+                        mx, my = pygame.mouse.get_pos()
+                        angle = math.atan2(HOOP_Y - self.player.y, HOOP_X - self.player.x)
+                        self.player.shoot(self.ball, angle=angle)
+                        # after shot, change turn
+                        self.turn = "ai"
+
+    def draw_menu(self):
+        self.screen.fill(DARK)
+        draw_icons_toolbar(self.screen)
+        draw_text(self.screen, "Mini Basketball — Player vs AI", 36, WIDTH//2, 120, color=WHITE)
+        draw_text(self.screen, "Select difficulty with UP / DOWN, press ENTER to start", 20, WIDTH//2, 170, color=GRAY)
+        # difficulty buttons
+        modes = list(DIFFICULTY_SETTINGS.keys())
+        for i, m in enumerate(modes):
+            y = 240 + i * 52
+            color = GREEN if m == self.selected_mode else GRAY
+            pygame.draw.rect(self.screen, (40,40,40), (WIDTH//2 - 160, y - 22, 320, 44), border_radius=10)
+            draw_text(self.screen, m, 28, WIDTH//2, y, color=color)
+        draw_text(self.screen, "Controls: ← → to move   SPACE to charge & shoot   P pause   R restart", 16, WIDTH//2, HEIGHT - 40, color=GRAY)
+
+    def draw_playfield(self):
+        self.screen.fill((50, 120, 60))  # court color
+        # court markings
+        pygame.draw.rect(self.screen, (30,90,40), (0, HEIGHT - 120, WIDTH, 120))
+        pygame.draw.line(self.screen, (200,180,120), (0, HEIGHT - 120), (WIDTH, HEIGHT - 120), 3)
+        # draw toolbar and icons
+        draw_icons_toolbar(self.screen)
+        # draw hoop
+        draw_hoop(self.screen, HOOP_X, HOOP_Y)
+
+        # draw players
+        self.player.draw(self.screen)
+        # AI draw (simple)
+        pygame.draw.rect(self.screen, (200,100,90), (int(self.ai.x)-self.ai.width//2, self.ai.y - self.ai.height, self.ai.width, self.ai.height), border_radius=8)
+        pygame.draw.circle(self.screen, GOLD, (int(self.ai.x), int(self.ai.y - self.ai.height - 10)), 10)
+
+        # draw ball
+        self.ball.draw(self.screen)
+
+        # draw turn indicator
+        turn_text = "Your turn" if self.turn == "player" else "AI's turn"
+        draw_text(self.screen, turn_text, 20, WIDTH - 120, 60, color=WHITE)
+
+        # draw charge bar
+        if self.player.shooting:
+            charge_w = int(120 * (self.player.charge / 1.6))
+            pygame.draw.rect(self.screen, GRAY, (40, HEIGHT - 40, 130, 16), border_radius=6)
+            pygame.draw.rect(self.screen, ORANGE, (40, HEIGHT - 40, charge_w, 16), border_radius=6)
+            draw_text(self.screen, "Power", 14, 40 + 15, HEIGHT - 48, color=WHITE, center=False)
+
+        # draw scoreboard
+        draw_text(self.screen, f"Player: {self.player_score}", 22, 120, 90, color=WHITE)
+        draw_text(self.screen, f"AI: {self.ai_score}", 22, 260, 90, color=WHITE)
+        # timer
+        mins = int(self.match_time) // 60
+        secs = int(self.match_time) % 60
+        draw_text(self.screen, f"Time: {mins:01d}:{secs:02d}", 22, WIDTH//2, 60, color=WHITE)
+
+    def draw_game_over(self):
+        self.screen.fill(DARK)
+        draw_text(self.screen, "Game Over", 48, WIDTH//2, HEIGHT//2 - 80, color=WHITE)
+        draw_text(self.screen, f"{self.game_over_reason}", 30, WIDTH//2, HEIGHT//2 - 20, color=GOLD)
+        draw_text(self.screen, f"Final Score — You: {self.player_score}   AI: {self.ai_score}", 22, WIDTH//2, HEIGHT//2 + 30, color=WHITE)
+        draw_text(self.screen, "Press R to restart or ESC to return to menu", 18, WIDTH//2, HEIGHT//2 + 80, color=GRAY)
+
+    def run(self):
+        while True:
+            dt = self.clock.tick(FPS) / 1000.0
+            self.handle_events()
+
+            keys = pygame.key.get_pressed()
+            if self.state == GameState.PLAYING:
+                # player movement continuous
+                if keys[pygame.K_LEFT] or keys[pygame.K_a]:
+                    self.player.move(-1)
+                if keys[pygame.K_RIGHT] or keys[pygame.K_d]:
+                    self.player.move(1)
+
+                # if player starts charging, update within update()
+                # but if player released space handled in events 
+
+            # update game logic
+            self.update(dt)
+
+            # drawing
+            if self.state == GameState.MENU:
+                self.draw_menu()
+            elif self.state == GameState.PLAYING:
+                self.draw_playfield()
+            elif self.state == GameState.PAUSED:
+                self.draw_playfield()
+                draw_text(self.screen, "PAUSED", 56, WIDTH//2, HEIGHT//2, color=WHITE)
+            elif self.state == GameState.GAME_OVER:
+                self.draw_game_over()
+
+            # simple bottom UI
+            pygame.display.flip()
+
+# -----------------------
+# Entry point
+# -----------------------
+if __name__ == "__main__":
+    game = BasketballGame()
+    game.run()
